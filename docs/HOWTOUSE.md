@@ -626,7 +626,8 @@ go test ./...
 发布流水线（`.github/workflows/action.yml`）分三个 job：`test`（gofmt + vet + `go test -race`）
 → `build`（5 个平台交叉编译，CGO 关闭）→ `release`（打 tag 时创建 Release）。
 `test` 不通过就不会构建，带着失败用例发不出去。触发条件是 `v*` / `pre-*` 形式的 tag，
-产物版本号取自 tag 名并剥掉前导 `v`。
+产物版本号取自 tag 名并剥掉前导 `v`。也可以在 Actions 页面手动触发（`workflow_dispatch`）
+只重建产物：此时没有 tag，版本号回落 `manual-<短 SHA>`，**不创建 Release**。
 
 ---
 

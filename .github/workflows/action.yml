@@ -79,10 +79,20 @@ jobs:
         run: |
           BUILD_TIME=$(date "+%F_%T")
           GIT_COMMIT=$(git rev-parse HEAD)
-          VERSION=${GITHUB_REF#refs/tags/}
-          # 上报服务端的 extras.version 与 buildinfo 注释约定的是 1.0.0 形式，不带 v 前缀；
-          # 只剥前导 v，pre-1.0.1 这类预发布 tag 原样保留。
-          VERSION=${VERSION#v}
+          # 只有 tag 触发才有版本号。手动触发（workflow_dispatch）时 GITHUB_REF 是
+          # refs/heads/<分支>，直接剥前缀会得到带斜杠的字符串，产物名变成路径导致构建失败，
+          # 所以非 tag 一律回落 manual-<短 SHA>，只构建产物、不发版（见 release job 的 if）。
+          case "${GITHUB_REF}" in
+            refs/tags/*)
+              VERSION=${GITHUB_REF#refs/tags/}
+              # 上报服务端的 extras.version 与 buildinfo 注释约定的是 1.0.0 形式，不带 v 前缀；
+              # 只剥前导 v，pre-1.0.1 这类预发布 tag 原样保留。
+              VERSION=${VERSION#v}
+              ;;
+            *)
+              VERSION="manual-$(git rev-parse --short HEAD)"
+              ;;
+          esac
           
           OUTPUT="ipaas-agent-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}"
           if [ "${{ matrix.goos }}" = "windows" ]; then
@@ -106,6 +116,9 @@ jobs:
 
   release:
     needs: build
+    # 手动触发只重建产物，不创建 Release：此时没有 tag，版本号是 manual-<短 SHA>，
+    # 发出去会变成一个名为分支引用的假版本。
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
