@@ -22,22 +22,36 @@ type CallbackResponse struct {
 
 func (df *DFWrap) GetDataModelV1() *IPaaSAgentProtocol {
 	if df.DataModelv1 == nil {
-		err := json.Unmarshal([]byte(df.Data), &df.DataModelv1)
-		if err != nil {
+		// 必须先解到局部变量、成功后再赋值给 df.DataModelv1。
+		// json.Unmarshal 遇到字段类型不符（例如平台把 headers 下发成空字符串）时，
+		// 会在报错之前就把目标指针分配出来并填好已经解析过的字段。如果直接解到 &df.DataModelv1，
+		// 第一次调用返回 nil，第二次调用却因为指针已非空而返回这个只填了一半的对象，
+		// 同一条坏报文前后两次得到不同结论，后面的调用方会把残缺数据当成合法请求去执行。
+		var model *IPaaSAgentProtocol
+		if err := json.Unmarshal([]byte(df.Data), &model); err != nil {
 			logger.Log1.Errorf("解析 DataFrame.Data 出错: %v", err)
 			return nil
 		}
+		df.DataModelv1 = model
 	}
 	return df.DataModelv1
 }
 
 func (df *DFWrap) GetDataJson() map[string]interface{} {
 	if df.dataJson == nil {
-		err := json.Unmarshal([]byte(df.DataFrame.Data), &df.dataJson)
-		if err != nil {
+		// 与 GetDataModelV1 同理，必须先解到局部变量、成功后再赋值。
+		// 语法合法但语义失败的报文（例如某个数值超出 float64）会让 json.Unmarshal 在报错之前
+		// 就把 map 分配出来、并填好已经解析过的键；直接解到 &df.dataJson 时，
+		// 第一次调用返回 nil，第二次却因为 map 已非空而返回这份半成品。
+		// 后果是路由结论取决于调用次序：GetPluginName 首读失败回落 http_plugin，
+		// 插件内二读却拿到 specVersion 照常执行，坏报文没有被拒掉。
+		// （纯语法错误不在此列：Unmarshal 的 checkValid 预扫描会先拒掉，目标根本不会被分配。）
+		var data map[string]interface{}
+		if err := json.Unmarshal([]byte(df.DataFrame.Data), &data); err != nil {
 			logger.Log1.Errorf("解析 DataFrame.Data 出错: %v", err)
 			return nil
 		}
+		df.dataJson = data
 	}
 	return df.dataJson
 }

@@ -1,9 +1,10 @@
 ## ipaas-agent 使用指南
 
 这份文档是"怎么把它跑起来并确认它在工作"的完整说明。所有行为描述都对应仓库里的实际代码
-（含函数名与文件位置），如果和 README 有冲突，以最后的"与 README 的差异"一节为准。
+（含函数名与文件位置），字段与错误码的权威说明见 [README](../README.MD)，本文补充部署、
+排错与长期运行部分。
 
-- 适用版本：v0.9.11 及之后的 main 分支
+- 适用版本：v1.0.0 及之后的 main 分支
 - 运行形态：单个 Go 可执行文件，无命令行参数，无图形界面
 - 支持平台：linux/amd64、linux/arm64、windows/amd64、darwin/amd64、darwin/arm64
 
@@ -11,7 +12,7 @@
 
 ## 1. 它是什么，解决什么问题
 
-`ipaas-agent`（内部叫"本地网关"）是装在**你自己的内网里**的一个常驻进程。它主动向外
+`ipaas-agent`（产品名"本地网关"）是装在**你自己的内网里**的一个常驻进程。它主动向外
 发起一条到钉钉开放平台的 WebSocket 长连接，钉钉的连接平台（iPaaS）需要访问你内网的
 HTTP 接口或数据库时，把请求顺着这条已有的连接送进来，由网关在本地执行后原路返回。
 
@@ -27,6 +28,14 @@ HTTP 接口或数据库时，把请求顺着这条已有的连接送进来，由
 连接平台的动作 ──(钉钉云端)──> 长连接 ──> 本地网关 ──> 内网 HTTP / MySQL / PG / SQL Server / Oracle
                                   <───────── 执行结果 ─────────┘
 ```
+
+两条默认的安全边界，部署前请先知道：
+
+- **HTTP 动作默认只允许访问私网地址**，回环与公网目标默认拒绝，需要放行的目标写
+  `plugins.http.allow_targets`（见 4.7）。
+- 注册长连接时会上报三项终端信息：主机名、操作系统版本、网关版本
+  （`pkg/client/client.go` 的 `WithExtras`，取自 `pkg/sysinfo` 与 `pkg/buildinfo`）。
+  它们会显示在连接平台控制台的"活跃终端"里。数据库连接信息与 SQL 结果不在上报范围内。
 
 ---
 
@@ -50,8 +59,8 @@ HTTP 接口或数据库时，把请求顺着这条已有的连接送进来，由
 
 ### 3.1 直接下载发布产物（推荐）
 
-从 [Releases](https://github.com/yhan1203/ipaas-agent/releases) 下载对应平台的包，
-解压到一个固定目录，例如：
+从 [Releases](https://github.com/open-dingtalk/ipaas-agent/releases) 下载对应平台的
+可执行文件，放到一个固定目录，例如：
 
 ```text
 /opt/ipaas-agent/
@@ -59,12 +68,16 @@ HTTP 接口或数据库时，把请求顺着这条已有的连接送进来，由
 └── config.yaml              # 需要你自己创建
 ```
 
-发布产物命名为 `ipaas-agent-<版本号>-<goos>-<goarch>`，Windows 带 `.exe` 后缀。
+- 产物命名为 `ipaas-agent-<版本号>-<goos>-<goarch>`，Windows 带 `.exe` 后缀。
+  版本号**不带 `v` 前缀**（流水线从 tag 名剥掉前导 `v`），例如 `ipaas-agent-1.0.0-linux-amd64`。
+- Release 里的资产是**单个二进制，不是压缩包**，下载后不需要解压；Linux/macOS 记得
+  `chmod +x`。从 Actions 的 artifact 下载才是 zip。
+- 不产出 windows/arm64。
 
 ### 3.2 从源码构建
 
 ```bash
-git clone https://github.com/yhan1203/ipaas-agent.git
+git clone https://github.com/open-dingtalk/ipaas-agent.git
 cd ipaas-agent
 go build -o ipaas-agent .
 ```
@@ -72,12 +85,15 @@ go build -o ipaas-agent .
 带上版本信息（发布流水线用的就是这条，见 `.github/workflows/action.yml`）：
 
 ```bash
-go build -ldflags "-X main.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
-  -X main.GitCommit=$(git rev-parse --short HEAD) \
-  -X main.Version=v0.9.11" -o ipaas-agent .
+go build -ldflags "-X github.com/open-dingtalk/ipaas-agent/pkg/buildinfo.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+  -X github.com/open-dingtalk/ipaas-agent/pkg/buildinfo.GitCommit=$(git rev-parse --short HEAD) \
+  -X github.com/open-dingtalk/ipaas-agent/pkg/buildinfo.Version=1.0.0" -o ipaas-agent .
 ```
 
-不传 `-ldflags` 时三个值都是 `DEV`，只影响日志里打印的版本号，不影响功能。
+注入点是 **`pkg/buildinfo` 包，不是 `main`**（旧文档里的 `-X main.Version` 已失效，
+照抄不会报错但版本恒为 `DEV`）。不传 `-ldflags` 时三个值都是 `DEV`：除了启动日志，
+`DEV` 还会作为 `extras.version` 上报到控制台，所以手工构建的包在"活跃终端"里显示的
+就是 `DEV`。
 
 ### 3.3 一个必须知道的坑：一切路径都以"进程工作目录"为准
 
@@ -102,23 +118,23 @@ cd /opt/ipaas-agent && ./ipaas-agent      # 正确：能找到 config.yaml
 
 ### 4.1 文件名与查找顺序
 
-- 固定叫 `config`，扩展名 `.yaml` 或 `.yml` 都能被加载（实测两者均可，建议统一用 `config.yaml`）。
+- 固定叫 `config`，扩展名 `.yaml` 或 `.yml` 都能被加载（建议统一用 `config.yaml`）。
 - 查找顺序：先当前工作目录，再 `./config` 子目录。
 - **没有命令行参数**，不能用 `-c` 指定配置路径，文件名也不可改。
 
 ### 4.2 完整示例
 
-下面是一份"什么都能跑通"的配置，实际使用时删掉用不到的部分即可：
+下面是一份覆盖主要能力的配置，实际使用时删掉用不到的部分即可：
 
 ```yaml
 # ---------- 认证：必填 ----------
 auth:
   clientID: dingeypapxxxxxxxxxxx
   clientSecret: xxxxxxxxxx7mQjlIF7q6YiFitxxxxxxxxxxxxxxxxxxxx
-  # 以下两项都可省略
+  # 以下各项都可省略
   openAPIHost: https://api.dingtalk.com   # 专有云/预发环境才需要改
-  proxy: ""                               # 只能经代理出网时填写
-  # 以下各库的 allow_remote 决定"能否由平台临时下发连接参数"，都可省略，见 4.6
+  proxy: ""                               # 只能经代理出网时填写，仅支持 http:// 与 socks5://
+  # 各库的 allow_remote 决定"能否由平台临时下发连接参数"，默认 false，见 4.6
   mysql:
     allow_remote: false
   pgsql:
@@ -130,14 +146,20 @@ auth:
   oracledb:
     allow_remote: false
 
-# ---------- 超时兜底：可省略，单位毫秒 ----------
+# ---------- 超时：可省略，单位毫秒 ----------
 timeout:
-  http_default_ms: 30000   # 平台没下发 timeout 时，一次 HTTP 动作允许的时长
-  http_max_ms: 0           # 对平台下发的 timeout 做上限截断，0 表示不限制
-  db_ms: 60000             # 一次数据库动作（连接 + 查询）的总时长
+  db_ms: 60000             # 一次数据库动作的期限，范围 1000 ~ 3600000，不能关闭
+  # 注意：http_default_ms / http_max_ms 从未生效，写了只会在日志里提示可以删除。
+  # HTTP 动作的超时由平台随请求下发，本地不可配，见 4.7。
 
-# ---------- 数据源：按需 ----------
+# ---------- HTTP 动作的目标放行规则：可省略 ----------
 plugins:
+  http:
+    # 不写这一段 = 默认只放行私网网段（10/8、172.16/12、192.168/16、fc00::/7）
+    # 写了这一段 = 替换默认规则，只有列出的目标可访问，内网网段要一并列出
+    allow_targets:
+      - 10.0.0.0/8
+      - erp.internal
   mysql:
     - host: 127.0.0.1
       port: 3306
@@ -168,8 +190,8 @@ plugins:
       config_key: oracle-main
 ```
 
-这份示例可以直接整份复制使用：注释只是标注用途，删掉用不到的数据源即可。注意 YAML 里
-顶层键不可重复，`auth` 下的各库开关必须像上面那样写在同一个 `auth:` 块内。
+注意 YAML 里顶层键不可重复，`auth` 下的各库开关必须像上面那样写在同一个 `auth:` 块内。
+`plugins.http` 与 `plugins.<库名>` 形状不同：前者是对象（只有 `allow_targets`），后者是列表。
 
 ### 4.3 `auth` 认证
 
@@ -180,7 +202,7 @@ plugins:
 | `auth.openAPIHost` | 否 | `https://api.dingtalk.com` | 开放平台地址，专有云或预发环境才需要改 |
 | `auth.proxy` | 否 | 空（直连） | 出网代理，如 `http://127.0.0.1:7890`、`socks5://127.0.0.1:1080` |
 | `auth.<库名>.allow_remote` | 否 | `false` | 是否允许平台临时下发连接参数，见 4.6 |
-| `auth.mssql.less_common_parameters` | 否 | 空 | 追加到 SQL Server 连接串尾部的参数 |
+| `auth.mssql.less_common_parameters` | 否 | 空 | 追加到 SQL Server 连接串尾部的参数，`k=v;k=v` |
 
 两个兼容写法，读代码时容易困惑，这里说明清楚（`pkg/config/load.go` 的 `GetAuthClientConfig`）：
 
@@ -199,6 +221,15 @@ export IPAAS_AGENT_AUTH_PROXY=http://127.0.0.1:7890
 `clientID` 或 `clientSecret` 为空时进程不会立刻报错退出，而是一直建不起连接并在后台重试，
 `log1.txt` 里会持续出现连接失败。排查连接问题时先看这两项是否为空。
 
+`auth.proxy` 的完整写法、放行要求与报错口径见 README「代理与重连」，这里只记三条最容易踩的：
+
+- 只接受 `http://` 与 `socks5://`。`https://`、`socks5h://`、`socks4://`、缺协议前缀、
+  少 `//`、空主机、端口越界等写法**启动即报错**，不会带着半可用的配置反复重试。
+- 代理侧要放行 CONNECT 到 `api.dingtalk.com:443`（或 `auth.openAPIHost` 指定的主机）
+  **以及接入点响应里动态返回的 wss 主机**。只放行前者会出现"取接入点成功、握手失败"。
+- 它**只作用于"连钉钉"这一个方向**。内网 HTTP 转发与数据库连接都直连内网，既不读
+  `auth.proxy` 也不读 `HTTP_PROXY` / `HTTPS_PROXY`。
+
 ### 4.4 `plugins.*` 数据源
 
 四个数据源的配置格式一致，都是**列表**，一个 `config_key` 对应一套库。字段定义在
@@ -206,34 +237,37 @@ export IPAAS_AGENT_AUTH_PROXY=http://127.0.0.1:7890
 
 | 字段 | 适用 | 说明 |
 | --- | --- | --- |
-| `host` | 全部 | 主机名或 IP |
-| `port` | 全部 | **必填，没有默认端口**。整数或字符串都行（`FlexInt` 兼容两种写法） |
+| `host` | 全部 | 主机名或 IP。MSSQL 另接受 ADO 写法：`tcp:10.0.0.1`、`10.0.0.1,1433`、`10.0.0.1\实例名` |
+| `port` | 全部 | **必填，没有默认端口**。整数或字符串都行（`FlexInt` 兼容两种写法）；MSSQL `host` 里自带的端口被它覆盖 |
 | `user` | 全部 | 数据库账号。注意是 `user`，不是 `username` |
 | `password` | 全部 | 密码 |
-| `database` | MySQL / PG / SQL Server | 库名 |
+| `database` | MySQL / PG / SQL Server | **只能是库名**。夹带 `?parseTime=true`、`?sslmode=disable` 这类参数会被当成库名的一部分（连接失败），不再生效 |
 | `service_name` | Oracle | 服务名，与 `sid` 二选一 |
 | `sid` | Oracle | SID，与 `service_name` 二选一 |
 | `config_key` | 全部 | 这套配置的引用名，平台侧就靠它指定用哪个库 |
-| `address` | — | 会被解析，但**不参与任何连接串**，写不写都不生效 |
+| `address` | — | 兼容保留字段，会被解析但**不参与任何连接串**，写不写都不生效 |
 | `connection_str` | — | 同上，当前代码未使用 |
 
 各数据库实际生成的连接串（摘自代码）：
 
 ```text
-MySQL       user:password@tcp(host:port)/database
-PostgreSQL  host=... port=... user=... password=... dbname=... sslmode=disable
-SQL Server  server=...;port=...;user id=...;password=...;database=...;<less_common_parameters>
-Oracle      go_ora.BuildUrl(host, port, service_name, user, password, {SID: sid})
+MySQL       user:password@tcp(host:port)/database        （驱动 FormatDSN）
+PostgreSQL  host=... port=... user=... password=... dbname=... sslmode=disable connect_timeout=<秒>
+SQL Server  sqlserver://user:password@host[/instance]?database=...&<less_common_parameters 并入 query>
+Oracle      go_ora.BuildUrl(host, port, service_name, user, password, {SID: sid, TIMEOUT: <秒>})
 ```
 
 由此可得几个实际约束：
 
 - **PostgreSQL 强制 `sslmode=disable`**，不能通过配置开启 TLS。
 - SQL Server 的 TLS 相关参数只能通过 `auth.mssql.less_common_parameters` 追加，
-  这是兼容只支持 TLS 1.0/1.1 的旧 SQL Server 的唯一入口。
+  这是兼容只支持 TLS 1.0/1.1 的旧 SQL Server 的唯一入口。键不区分大小写、值两端空格会被
+  去掉、同名键后者覆盖前者；写错时云端只收到"数据库连接参数无效"，原始原因在 `log1.txt`。
 - Oracle 同时填 `service_name` 和 `sid` 时行为由驱动决定，请只填一个。
 - 数据库连接是**每次动作临时建立、用完立刻关闭**（各插件 `DoSQLExecute` 里 `defer db.Close()`），
   没有连接池。所以网络抖动表现为单次失败，不会因为连接池失效而持续报错。
+- MySQL 结果里驱动以 `[]byte` 返回的列（文本、日期、`BLOB` 等）统一转成字符串，
+  二进制内容需要自行再解码。
 
 ### 4.5 密码里的特殊字符
 
@@ -262,35 +296,69 @@ if remoteConf.ConfigKey == "" && p.AllowRemote {
 - 平台**没带** `config_key` 且 `allow_remote: true` → 用平台传来的连接参数。
 - 平台**没带** `config_key` 且 `allow_remote: false` → 报 `未找到配置或不允许远程配置`。
 
-默认为 `false`（`auth.mysql.allow_remote`、`auth.mssql.allow_remote` 在代码里显式
-`SetDefault`，另外两个读不到值时同样按 `false` 处理）。它本质是一个安全开关：打开意味着
-允许云端指定一个任意的内网地址去连，请按需权衡。
+四个库都显式 `SetDefault(..., false)`。它本质是一个安全开关：打开意味着允许云端指定一个
+任意的内网地址去连，请按需权衡。
 
-### 4.7 `timeout`：超时兜底
+### 4.7 HTTP 动作的目标限制与响应上限
 
-单位统一为**毫秒**。这三个键对应上游 issue #1（原本 HTTP 超时写死 5 秒、数据库查询永不超时），
-实现见 `pkg/config/v1/timeout.go`。
+实现见 `pkg/plugins/v1/http_policy.go`，完整口径见 README「http 插件」。要点：
 
-| 键 | 默认 | 作用 |
-| --- | --- | --- |
-| `timeout.http_default_ms` | `30000` | 平台没下发 `timeout` 时，一次 HTTP 动作允许的时长 |
-| `timeout.http_max_ms` | `0`（不限制） | 对平台下发的 `timeout` 做上限截断 |
-| `timeout.db_ms` | `60000` | 一次数据库动作从建连到取完结果的总时长 |
+- 默认只放行私网：`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`fc00::/7`。
+  回环（`127.0.0.1` / `localhost`）、链路本地与公网地址默认拒绝，
+  错误码 `LOCAL_AGENT_TARGET_FORBIDDEN`。
+- `plugins.http.allow_targets` 是字符串列表，每项为主机名、IP 或 CIDR（不支持通配符、
+  端口、URL）。**它替换默认规则而非追加**，要放行内网就把内网网段一并列出。
+  列表里有一项写错（如 `10.0.0.256`、带端口）时整个 HTTP 插件停用并在启动界面/日志提示，
+  改对后热更新自动恢复。
+- 域名解析出多个地址时任一通过即放行，建连只连向通过校验的地址；重定向逐跳重新校验，
+  最多 10 跳（`LOCAL_AGENT_REDIRECT_LIMIT`）。
+- 云厂商实例元数据 / 凭据端点**始终拒绝，写进白名单也无效**：`169.254.169.254`、
+  `169.254.170.2`、`169.254.170.23`、`fd00:ec2::254`、`fd00:ec2::23`、`fd20:ce::254`、
+  `100.100.100.200`、`169.254.0.23`、`168.63.129.16`。
+- 响应体上限 10 MB，超过返回 `LOCAL_AGENT_RESPONSE_TOO_LARGE`。
 
-生效顺序：平台下发的值优先 → 平台没给则用 `http_default_ms` → 设置了 `http_max_ms` 再截断。
-填 `0` 或负数会回落到内置默认值，不会出现"永不超时"。
+### 4.8 `timeout`：超时口径
 
-**协议版本会影响报文里 `timeout` 字段的单位**，这是个容易踩的坑：
+单位统一为**毫秒**。实现见 `pkg/config/v1/timeout.go` 与 `pkg/plugins/v1/http_policy.go`。
 
-- 协议 `1.0` 的 `timeout` 是**秒**（`pkg/plugins/v1/proxy_http.go` 会 `*1000` 换算）。
-- 协议 `2.0` 的 `timeout` 是**毫秒**。
-- 本文档的本地配置**始终是毫秒**。
+**HTTP 动作：本地配置文件改不了它。**
 
-### 4.8 协议 1.0 的 MySQL 代理：走顶层 `mysql:` 键
+- 超时由连接平台随每次请求下发，**协议 1.0 与 2.0 都是毫秒**（旧文档写的"1.0 是秒、
+  代码会 `*1000`"已不成立，`NormalizeHTTPTimeout` 对两个协议一视同仁）。
+- 平台没下发或下发 `0`/负数 → 按 **10 秒**；超过 **55 秒** → 按 55 秒执行。
+- `timeout.http_default_ms` / `timeout.http_max_ms` **从未生效**，写了会在启动日志里
+  提示可以删除（`pkg/config/load.go`）。
+
+**数据库动作：`timeout.db_ms`**
+
+| 键 | 默认 | 范围 | 说明 |
+| --- | --- | --- | --- |
+| `timeout.db_ms` | `60000` | `1000` ~ `3600000` | 写 `0` 或省略等于默认值；超出范围按就近边界生效并在日志提示；**不能关闭** |
+
+它能约束到哪些阶段**取决于驱动**，不是"建连 + 握手 + 执行 + 取数"四阶段全覆盖：
+
+| 驱动 | 实际约束 |
+| --- | --- |
+| MySQL | 建连、执行、取结果都受约束，期限到期即断开连接 |
+| MSSQL | 执行与取数受连接级读写期限约束；建连另有驱动自带的 **15 秒**期限，先到先报 |
+| Oracle | 驱动按这个值换算出 `TIMEOUT`，给每次网络读写设期限 |
+| PGSQL | **只有建连与握手受约束**。pq 握手结束后把连接期限清零，执行与取数没有驱动级期限；到期只是另开连接发取消请求，不关正在读的那条连接 |
+
+由此：
+
+- 超过 60 秒的查询请调大 `db_ms`；PGSQL 取数阶段被中间设备吞包时，调大这个值也不解决问题。
+- 本地期限到了返回 `LOCAL_AGENT_DB_TIMEOUT`，整次动作按失败返回，**不会**返回取了一半的结果。
+- **驱动自带的更短期限先到时返回驱动原始错误**，不是 `LOCAL_AGENT_DB_TIMEOUT`，
+  调大 `db_ms` 对这类失败无效（典型是 MSSQL 建连的 15 秒、`less_common_parameters` 里
+  显式写的 `connection timeout`——后者以用户配置为准）。
+- PGSQL 握手与 Oracle 网络读写由驱动按"秒"计时，不足 1 秒向上取整。
+- 回调上下文被取消（例如长连接断开）返回 `LOCAL_AGENT_DB_CANCELED`。
+
+### 4.9 协议 1.0 的 MySQL 代理：走顶层 `mysql:` 键
 
 历史遗留：协议 1.0 的 MySQL 代理读的是**顶层 `mysql:`**，和 2.0 的 `plugins.mysql` 是两套
 互不相通的配置（`pkg/plugins/v1/proxy_mysql.go` 的 `findConfigByKey` 里
-`viper.UnmarshalKey("mysql", ...)`）。字段名也不同：
+`snapshot.UnmarshalKey("mysql", ...)`）。字段名也不同：
 
 ```yaml
 # 只有需要兼容协议 1.0 的 MySQL 连接器时才需要这一段
@@ -303,16 +371,27 @@ mysql:
 ```
 
 如果连接平台上用的是旧版 MySQL 连接器，而配置只写了 `plugins.mysql`，日志里会出现
-`mysql config xxx not found`，平台侧拿到的是一个空的 `null` 而不是明确报错——这是最容易
-被误判成"网络问题"的一种失败。
+`mysql config xxx not found`，云端收到明确的失败 `未找到 MySQL 配置: xxx`。
+（v1.0.0 之前这里返回的是"成功、结果 `null`"，最容易被误判成网络问题。）
 
-### 4.9 配置热更新
+### 4.10 配置热更新
 
-网关通过 `viper.WatchConfig` 监听配置变化，保存即生效，不用重启。但生效范围有限：
+网关监听配置文件变化（`viper.WatchConfig` + 100ms 去抖），保存即生效，不用重启。
+生效范围分两类：
 
-- **立即生效**：`plugins.*` 数据源、`auth.*.allow_remote`、`timeout.*`（超时是每次调用现读的）。
-- **需要重启**：`auth.clientID`、`auth.clientSecret`、`auth.openAPIHost`、`auth.proxy`。
-  这几项只在建立连接的那一刻读取，改了要重启进程才会用新值重连。
+- **立即生效**：`plugins.*` 数据源、`plugins.http.allow_targets`、`auth.*.allow_remote`、
+  `auth.mssql.less_common_parameters`、`timeout.db_ms`（每次调用现读）。
+- **下次重连时生效**：`auth.clientID`、`auth.clientSecret`、`auth.openAPIHost`、`auth.proxy`。
+  这几项在建连那一刻读取；重连会重新读配置，所以运行期间改对它们，下一次掉线重连就用新值，
+  不必重启。**连接正常时修改这些值不会主动触发重连。**
+
+失败时的兜底：
+
+- 某个插件的新配置不合法 → 该插件沿用旧配置（启动时就失败的保持停用），其余插件照常应用，
+  日志列出未能应用的插件名。
+- 配置文件本身解析失败 → 保留上一次有效配置，日志只给分类原因，不回显文件内容。
+- 软链换指向、K8s ConfigMap 轮换（旧时间戳目录被删）都已处理：监听会先挂到新目录再重载，
+  挂失败会定时重试，不会刷屏也不会永久错过变更。
 
 ---
 
@@ -323,32 +402,35 @@ cd /opt/ipaas-agent
 ./ipaas-agent
 ```
 
-终端里会看到 pterm 渲染的"IPaaS 本地网关"标题栏，然后：
+终端里会看到 pterm 渲染的"IPaaS 本地网关"标题栏，然后是三种结论之一（`main.go`）：
 
 ```text
-✔ 初始化成功
+✔ 初始化成功                                          # 插件都起来了，且已连上钉钉
+✘ 以下插件初始化失败、暂未启用: xxx。原因见 log1.txt…    # 有插件停用，其余照常
+✘ 初始化完成，与服务器的连接将在后台重试                 # 进程活着但还没连上
 ```
 
-看到这一行才叫起来了。如果是这一行，说明进程活着但还没连上钉钉：
-
-```text
-✘ 初始化完成，与服务器的连接将在后台重试
-```
-
-这种状态下网关不会退出，会按 **2 秒起、每次翻倍、上限 1 分钟**的退避持续重连，网络恢复后
-自动接上，不需要人工重启（对应上游 issue #2；修复前的行为是直接退出进程）。
+后两种状态下网关都**不会退出**：建连按 **2 秒起、每次翻倍、上限 1 分钟**的退避持续重试，
+前 6 次失败逐次记日志，之后每 10 次记一次并提示检查凭据 / 网络 / 代理；改对配置后下一次
+重试自动接上，成功时界面提示已连接。每次建连最多等 **50 秒**（取接入点 5 秒 + 握手 45 秒），
+代理无响应不会无限卡住。
 
 `log1.txt` 里对应的成功标志是这两行：
 
 ```text
-info    启动程序        buildTime=... gitCommit=... version=v0.9.11
+info    启动程序        buildTime=... gitCommit=... version=1.0.0
 info    成功连接到服务器
 ```
 
-`version=DEV` 说明这个二进制构建时没传 `-ldflags`，属正常。
+`version=DEV` 说明这个二进制构建时没传 `-ldflags`（见 3.2）。
 
-连接建立后，网关会在**空闲 30 秒**时发送一次 WebSocket 心跳（SDK 默认 120 秒）。这是为了让
-NAT/防火墙静默掐断连接时能被发现，而不是挂在一个死连接上一直不自知。
+**首次连上之后的掉线由网关自己守护**：每 5 秒探活一次，发现断开就按同一套退避与 50 秒
+建连时限重连，日志里留下 `与服务器的连接已中断，开始重连` 和 `连接中断后已重新连接到服务器`
+（界面提示 `已连接到服务器`）。不使用长连接 SDK 的自动重连
+——它重连时不设握手超时，走代理且代理无响应时会永远挂住，进程看着正常、云端一直离线。
+
+连接空闲时按 **30 秒**发送一次 WebSocket 心跳（SDK 默认 120 秒），等 pong 5 秒。
+静默断链（对端不再回包但 TCP 没断）最迟在心跳超时后被发现，加上探活与退避，恢复通常几十秒。
 
 ---
 
@@ -364,6 +446,9 @@ NAT/防火墙静默掐断连接时能被发现，而不是挂在一个死连接�
 - `1.0`：`specVersion` 在 `headers` 里，靠 `headers.type`（`http` / `mysql`）路由。
 - 识别不出版本的一律按 HTTP 处理。
 
+坏报文（例如 `headers` 被下发成空字符串、数值超出 float64 范围）会被一致地拒掉，
+不会 panic，也不会"首读失败回落 HTTP、二读却按 2.0 执行"。
+
 ### 6.2 内置的插件名
 
 | 名字 | 作用 |
@@ -377,8 +462,8 @@ NAT/防火墙静默掐断连接时能被发现，而不是挂在一个死连接�
 | `version_plugin` | 回报协议版本，返回 `{"name":"version_plugin","protocol_version":"2.0"}` |
 
 协议 1.0 的 HTTP 报文还有一个二次路由：带上 header `x-ipaas-plugin-name: mysql_plugin`
-（或其它插件名），可以让 1.0 的 HTTP 通道去调用数据库插件，结果会被包装成 HTTP 响应的形状
-（`pkg/plugins/http_plugin.go` 的 `handleV1`）。这是内部约定，普通 HTTP 代理不要设置它。
+（或其它插件名，键不区分大小写），可以让 1.0 的 HTTP 通道去调用数据库插件，结果会被包装成
+HTTP 响应的形状（`pkg/plugins/http_plugin.go`）。这是内部约定，普通 HTTP 代理不要设置它。
 
 ### 6.3 数据库动作的报文与返回
 
@@ -390,7 +475,7 @@ NAT/防火墙静默掐断连接时能被发现，而不是挂在一个死连接�
 
 `config_key` 留空且 `allow_remote: true` 时，可以把 `host`/`port`/`user`/`password`/`database` 一起带进来。
 
-返回结构固定为：
+返回结构固定为（`pkg/plugins/sql_executor.go` 的 `QueryResult`）：
 
 ```json
 {
@@ -402,15 +487,16 @@ NAT/防火墙静默掐断连接时能被发现，而不是挂在一个死连接�
 }
 ```
 
-`message` 成功时恒为 `success`，失败时是具体的错误文本（例如 `Unknown database 'xxx'`），
-平台侧看到的报错就来自这里。
+`message` 成功时恒为 `success`，失败时是错误文本。关于 SQL 与结果有四点实际约束：
 
-关于 SQL 有三点实际约束，都源于代码走的是 `db.QueryContext` 且没有打开驱动的多语句开关：
-
-- 面向 **`SELECT`** 设计。`INSERT`/`UPDATE`/`DELETE` 会被执行，但响应里只有空结果集，
-  **取不到受影响行数**。
+- 面向 **`SELECT`** 设计。走的是 `db.QueryContext`，`INSERT`/`UPDATE`/`DELETE` 会被执行，
+  但响应里只有空结果集，**取不到受影响行数**。
 - **一次只能一条语句**，`select 1; select 2` 这种分号多语句会被驱动拒绝。
-- MySQL 插件结果里的二进制字段会统一转成字符串，`BLOB` 内容需要自行再解码。
+- 某一行读取失败（典型是结果含 `NULL` 而列类型接收不了）时，这一行被跳过、其余行照常返回，
+  `message` 仍是 `success`，`log1.txt` 里记一条 `部分行扫描失败已被跳过，返回的结果集不完整`
+  警告。**这是历史行为，结果集可能不完整而云端看不出失败**，对行数敏感的场景请自行核对。
+- 云端收到的错误文本里不会出现连接串和密码：含凭据的错误整条替换为固定文案并提示查看
+  `log1.txt`；本地日志保留原始错误，只把密码打码为 `******`。
 
 ### 6.4 怎么确认"平台到网关"这条链路通了
 
@@ -428,20 +514,28 @@ NAT/防火墙静默掐断连接时能被发现，而不是挂在一个死连接�
 
 | 现象 / 日志关键字 | 原因 | 处理 |
 | --- | --- | --- |
-| `读取配置文件出错: Config File "config" Not Found` | 工作目录不对（3.3），或文件没命名成 `config.yaml` | 启动前 `cd` 到配置所在目录；托管启动时设置工作目录 |
+| `读取配置文件出错: Config File "config" Not Found` | 工作目录不对（3.3），或文件没命名成 `config.yaml`/`config.yml` | 启动前 `cd` 到配置所在目录；托管启动时设置工作目录 |
 | `连接到服务器失败`，不断退避重试 | 凭证为空或错误、出网被拦、该走代理没配 | 核对 `auth.*`；`curl -v https://api.dingtalk.com`；需要时配 `auth.proxy` |
-| 持续的 401 / 鉴权类错误 | `clientID`/`clientSecret` 与应用不匹配，或应用未开通 Stream 能力 | 到开发者后台核对凭证与能力开通情况 |
+| 取接入点成功但一直握手失败 | 代理只放行了 `api.dingtalk.com:443`，没放行接入点返回的 wss 主机 | 代理白名单补上动态 wss 主机（4.3） |
+| 启动即报代理配置错误 | `auth.proxy` 写了 `https://`、`socks5h://`、缺前缀、端口越界等 | 只用 `http://` 或 `socks5://`，按 README 的清单核对 |
+| `LOCAL_AGENT_TARGET_FORBIDDEN` | HTTP 目标不在放行范围：默认只私网，回环与公网被拒 | 把目标写进 `plugins.http.allow_targets`，**并一并列出内网网段**（它替换默认规则） |
+| HTTP 插件整个停用、启动界面列出插件名 | `allow_targets` 里有一项写错（带端口/URL/非法 IP） | 改对那一项，热更新自动恢复 |
+| `LOCAL_AGENT_RESPONSE_TOO_LARGE` | 内网响应体超过 10 MB | 让接口分页或缩小返回体，上限不可配 |
+| `LOCAL_AGENT_REDIRECT_LIMIT` | 重定向超过 10 跳 | 检查目标是否在循环跳转 |
+| `LOCAL_AGENT_DB_TIMEOUT` | 本地 `timeout.db_ms` 期限到了 | 判断是后端确实慢还是值偏小，调大 `db_ms`（4.8） |
+| 数据库报驱动原始超时错误（非上面这个码） | 驱动自带的更短期限先到，如 MSSQL 建连 15 秒 | 调大 `db_ms` 无效；MSSQL 可在 `less_common_parameters` 写 `connection timeout` |
+| PGSQL 取数长时间挂住、没有超时报错 | pq 握手后清零连接期限，执行/取数不受 `db_ms` 约束 | 已知限制（4.8）；排查链路是否被中间设备吞包 |
 | `未找到配置或不允许远程配置: xxx` | 平台没带 `config_key`，或带了但本地没有同名条目 | 让平台带上正确的 `config_key`，或按 4.6 打开 `allow_remote` |
-| `mysql config xxx not found`，平台拿到 `null` | 用的是协议 1.0 的 MySQL 连接器，但没配顶层 `mysql:` | 按 4.8 补顶层 `mysql:` 配置 |
-| HTTP 动作约 5 秒就失败 | 老版本写死的超时（v0.9.11 已修） | 升级到 v0.9.11，或按 4.7 配 `http_default_ms` |
-| `context deadline exceeded` | 触发了 `timeout.*` 兜底 | 判断是后端确实慢还是值偏小，按 4.7 调整 |
+| `mysql config xxx not found` / `未找到 MySQL 配置` | 用的是协议 1.0 的 MySQL 连接器，但没配顶层 `mysql:` | 按 4.9 补顶层 `mysql:` 配置 |
 | `connection refused` / 连接超时 | 数据库地址或端口不可达 | 在**网关所在机器**上 `telnet host port` 验证，不要用办公网笔记本验证 |
 | `Access denied for user` | 账号、密码或库名不对 | 注意密码里的 YAML 特殊字符（4.5）；先在网关本机用同名账号连一次 |
-| 连接过一会儿断，之后又自愈 | 此前是 NAT 静默掐断（v0.9.11 已加 30 秒心跳） | 升级版本；若仍频繁断开，检查中间设备的会话超时 |
-| `解析 ... 配置出错` | YAML 结构不符合 `plugins.{库名}` 的列表格式 | 检查缩进；列表项必须以 `-` 开头 |
-| 平台侧长时间无响应 | 数据库查询或 HTTP 卡住 | v0.9.11 起有 `db_ms`/`http_*` 兜底；升级后配一个合理上限 |
+| 数据库连接失败且库名里带 `?` | `database` 夹带了连接参数，1.0.0 起不再支持 | 库名只填库名；MSSQL 参数改写到 `less_common_parameters` |
+| 连接过一会儿断，之后又自愈 | NAT/防火墙静默掐断，由心跳 + 探活发现后重连 | 正常行为；若频繁断开检查中间设备的会话超时 |
+| `解析 ... 配置出错` | YAML 结构不符合 `plugins.{库名}` 的列表格式 | 检查缩进；列表项必须以 `-` 开头；顶层键不可重复 |
+| 平台侧长时间无响应 | 数据库查询或 HTTP 卡住 | HTTP 有 55 秒硬上限；数据库按 4.8 的逐驱动口径判断 |
 
 排查连接层细节时，直接在 `log2.txt` 里找 SDK 的心跳与重连记录，它比 `log1.txt` 更贴近底层。
+贴日志求助前记得把密码、Secret 打码。
 
 ---
 
@@ -503,14 +597,17 @@ Start-ScheduledTask -TaskName ipaas-agent
 - 网关没有连接池和其它常驻状态，随时可以直接结束进程再启动，不影响平台侧已有配置。
 - 升级：备份二进制和 `config.yaml` → 替换二进制 → 启动 → 确认 `log1.txt` 出现
   `成功连接到服务器`。回滚就是把二进制换回去。
-- 跨版本注意：`timeout.*` 与 `auth.proxy` 是 v0.9.11 新增的，回滚到旧版本时它们会被忽略
-  （不报错），但超时行为会退回"写死 5 秒 / 数据库不超时"。
+- **升级到 1.0.0 前先核对这几处行为变化**（详见 release_notes 与 README）：
+  HTTP 默认只放行私网；`database` 不能再夹带连接参数；`timeout.db_ms` 不能关闭；
+  `timeout.http_default_ms` / `http_max_ms` 从未生效；内网 HTTP 转发不再读环境变量代理。
+  回滚到旧版本时这些限制会消失，但配置里的新键会被忽略（不报错）。
 
 ---
 
 ## 9. 开发与测试
 
 ```bash
+gofmt -l .          # 应无输出
 go build ./...
 go vet ./...
 go test ./...
@@ -526,27 +623,26 @@ go test ./...
 
 开启后如果库、账号、表结构缺任何一项，会以**失败**明确报出来，不会被静默跳过。
 
+发布流水线（`.github/workflows/action.yml`）分三个 job：`test`（gofmt + vet + `go test -race`）
+→ `build`（5 个平台交叉编译，CGO 关闭）→ `release`（打 tag 时创建 Release）。
+`test` 不通过就不会构建，带着失败用例发不出去。触发条件是 `v*` / `pre-*` 形式的 tag，
+产物版本号取自 tag 名并剥掉前导 `v`。
+
 ---
 
-## 10. 与 README 的差异，以及当前已知限制
+## 10. 当前已知限制
 
-以下几处 README 的说法与代码不一致，以代码和本文档为准：
-
-1. 字段名：README 的 MySQL 一节写的是 `username`，实际字段是 **`user`**（只有协议 1.0 的顶层
-   `mysql:` 才用 `username`）。
-2. `addr` / `address`：README 说"可选，未提供则用 host 和 port 拼接"，实际上这两个字段
-   **被解析但不参与任何连接串**，填了也不生效。
-3. 认证字段：README 只介绍 `client.client_id` / `client.client_secret`，实际推荐使用
-   `auth.clientID` / `auth.clientSecret`，旧字段仍兼容但优先级较低。
-4. README 没有提到工作目录这一层，而它恰好是最常见的启动失败原因（3.3）。
-
-当前确实存在、但按最小改动原则未改动的限制：
+以下限制确实存在，按最小改动原则未改动：
 
 - 数据库插件每次动作新建连接、用完关闭，没有连接池；高频调用时建连开销会体现在耗时日志里。
-- PostgreSQL 固定 `sslmode=disable`，无法开启 TLS。
+- PostgreSQL 固定 `sslmode=disable`，无法开启 TLS；执行与取数阶段不受 `timeout.db_ms` 约束。
+- 部分行扫描失败被跳过时仍按 `success` 返回，只在本地日志记警告（6.3）。
+- 数据库动作面向查询设计，写操作拿不到受影响行数。
 - 日志不轮转、等级固定 `Info`、没有输出到 stdout 的开关。
-- 配置只认工作目录下的 `config.yaml`，不支持命令行指定路径。
-- 数据库动作面向查询设计，写操作拿不到受影响行数（6.3）。
+- 配置只认工作目录下的 `config.yaml`/`config.yml`，不支持命令行指定路径。
+- HTTP 响应体 10 MB 上限、55 秒超时上限、10 跳重定向上限都不可配。
+- `auth.clientID` / `clientSecret` / `openAPIHost` / `proxy` 改动后不会主动重连，
+  要等下一次掉线重连才生效（4.10）。
 
-需要帮助时可以在 [issue 区](https://github.com/yhan1203/ipaas-agent/issues) 提问，并附上
+需要帮助时可以在 [issue 区](https://github.com/open-dingtalk/ipaas-agent/issues) 提问，并附上
 `log1.txt` 中相关时间段的片段（记得先把密码、Secret 打码）。

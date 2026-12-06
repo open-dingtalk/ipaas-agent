@@ -10,3 +10,6 @@
 # 忽略所有目录下的 log1.txt 和 log2.txt
 **/log1.txt
 **/log2.txt
+# 本地构建产物与发布用的交叉编译二进制，不进仓库
+/dist
+/ipaas-agent-*

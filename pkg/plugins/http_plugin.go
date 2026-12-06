@@ -4,16 +4,25 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"reflect"
 	"strings"
 
 	"github.com/open-dingtalk/dingtalk-stream-sdk-go/payload"
-	"github.com/open-dingtalk/ipaas-agent/pkg/config"
 	"github.com/open-dingtalk/ipaas-agent/pkg/logger"
 	v1 "github.com/open-dingtalk/ipaas-agent/pkg/plugins/v1"
 )
+
+var sharedHTTPClient = v1.NewPolicyHTTPClient()
+
+// headerKeys 只记录头名称，不落鉴权头的值
+func headerKeys(headers map[string]string) []string {
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	return keys
+}
 
 type HTTPPlugin struct {
 	// 可以有插件自己的配置
@@ -28,7 +37,9 @@ func NewHTTPPlugin() *HTTPPlugin {
 }
 
 func (p *HTTPPlugin) Init() error {
-	// 初始化插件，例如读取配置
+	if err := v1.ReloadHTTPPolicy(); err != nil {
+		return err
+	}
 	logger.Log1.WithField("plugin", p.Name).Info("HTTP插件已初始化")
 	return nil
 }
@@ -74,8 +85,13 @@ func (p *HTTPPlugin) handleV1(ctx context.Context, df *v1.DFWrap) (*payload.Data
 	for k, v := range dataModel.Body.HTTPRequest.Headers {
 		if strings.ToLower(k) == "x-ipaas-plugin-name" {
 			pluginName := v
-			plugin, exists := p.pm.plugins[pluginName]
-			if !exists {
+			if p.pm == nil {
+				break
+			}
+			plugin, exists := p.pm.GetPlugin(pluginName)
+			// 指向本插件自己时按普通 HTTP 请求处理：继续走二级路由会带着同一帧重入 handleV1，
+			// 无限递归直到栈溢出、整个进程崩溃。
+			if !exists || plugin == Plugin(p) {
 				break
 			}
 
@@ -105,12 +121,15 @@ func (p *HTTPPlugin) handleV1(ctx context.Context, df *v1.DFWrap) (*payload.Data
 	}
 
 	// 正常 http 请求
-	resp, err := v1.HandleHTTPRequest(dataModel.Body.HTTPRequest)
-	return v1.NewSuccessDataFrameResponseV1(resp), err
+	resp, err := v1.HandleHTTPRequest(ctx, dataModel.Body.HTTPRequest)
+	if err != nil {
+		return payload.NewErrorDataFrameResponse(err), err
+	}
+	return v1.NewSuccessDataFrameResponseV1(resp), nil
 }
 
 // v2 仅仅处理HTTP请求，插件在外面已经被路由
-func (p *HTTPPlugin) handleV2(parentCtx context.Context, df *v1.DFWrap) (*payload.DataFrameResponse, error) {
+func (p *HTTPPlugin) handleV2(ctx context.Context, df *v1.DFWrap) (*payload.DataFrameResponse, error) {
 	// 处理 v2 版本的逻辑
 	logger.Log1.Trace("处理 HTTP 的消息")
 	request, err := df.GetPluginDataWithType(reflect.TypeOf(v1.HTTPRequest{}))
@@ -118,13 +137,21 @@ func (p *HTTPPlugin) handleV2(parentCtx context.Context, df *v1.DFWrap) (*payloa
 		return nil, err
 	}
 	httpRequest := request.(*v1.HTTPRequest)
-	logger.Log1.WithField("request", httpRequest).Info("收到 HTTP 请求")
+	logger.Log1.WithFields(map[string]interface{}{
+		"method":     httpRequest.Method,
+		"timeoutMs":  httpRequest.Timeout,
+		"headerKeys": headerKeys(httpRequest.Headers),
+	}).Info("收到 HTTP 请求")
+
+	timeout := v1.NormalizeHTTPTimeout(httpRequest.Timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
 	// 开始HTTP请求
-	// 创建请求
-	req, err := http.NewRequest(httpRequest.Method, httpRequest.URL, strings.NewReader(httpRequest.Body))
+	req, err := http.NewRequestWithContext(reqCtx, httpRequest.Method, httpRequest.URL, strings.NewReader(httpRequest.Body))
 	if err != nil {
-		return nil, err
+		v1.LogHTTPFailure("构造 HTTP 请求失败", httpRequest.URL, err)
+		return nil, v1.SanitizeHTTPError(err)
 	}
 
 	// 设置请求头
@@ -133,27 +160,18 @@ func (p *HTTPPlugin) handleV2(parentCtx context.Context, df *v1.DFWrap) (*payloa
 		req.Header.Set(key, value)
 	}
 
-	// 超时控制：平台下发的 timeout 单位是毫秒，为 0 时用本地默认值兜底，
-	// 否则 http.Client 的 0 表示永不超时，一次卡住的后端调用会一直占着回调。
-	if parentCtx == nil {
-		parentCtx = context.Background()
-	}
-	ctx, cancel := context.WithTimeout(parentCtx, config.GetTimeoutConfig().HTTPTimeout(httpRequest.Timeout))
-	defer cancel()
-	req = req.WithContext(ctx)
-
-	client := &http.Client{}
-
-	// 发送请求
-	resp, err := client.Do(req)
+	// 发送请求（超时由 reqCtx 控制；建连期复核目标 IP）
+	resp, err := sharedHTTPClient.Do(req)
 	if err != nil {
-		return nil, err
+		v1.LogHTTPFailure("HTTP 请求失败", httpRequest.URL, err)
+		return nil, v1.SanitizeHTTPError(err)
 	}
 	defer resp.Body.Close()
 
-	// 读取响应体
-	body, err := io.ReadAll(resp.Body)
+	// 读取响应体（10MB 上限）
+	body, err := v1.ReadLimitedBody(resp.Body)
 	if err != nil {
+		v1.LogHTTPFailure("读取 HTTP 响应失败", httpRequest.URL, err)
 		return nil, err
 	}
 

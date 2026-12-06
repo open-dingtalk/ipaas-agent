@@ -2,56 +2,47 @@ package v1
 
 import "time"
 
-// 未显式配置时使用的默认超时（毫秒）
+// 数据库动作超时（毫秒）的默认值与允许范围。
 const (
-	DefaultHTTPTimeoutMS = 30000
-	DefaultDBTimeoutMS   = 60000
+	// DefaultDBTimeoutMS 未配置或配置为非正数时使用
+	DefaultDBTimeoutMS = 60000
+	// MinDBTimeoutMS 下限。这个配置的单位是毫秒，最常见的误配是按秒写成 30、60，
+	// 不设下限的话所有数据库动作都会在几十毫秒内超时，而且看不出是配置问题。
+	MinDBTimeoutMS = 1000
+	// MaxDBTimeoutMS 上限（1 小时）。平台侧等不了这么久，这里只是防止写错数量级，
+	// 同时保证换算成 time.Duration 时不会溢出。
+	MaxDBTimeoutMS = 3600000
 )
 
-// TimeoutConfig 本地网关侧的超时兜底配置，单位统一为毫秒。
-// 平台下发的 timeout 优先级更高，这里只负责"平台没给值"和"值超出本地允许范围"两种情况。
+// TimeoutConfig 本地网关侧的超时配置，单位统一为毫秒。
+//
+// 只有数据库动作的超时由本地配置决定。HTTP 动作的超时由平台随请求下发，
+// 本地只做"未下发时取默认值、超过上限时截断"，规则固定在 plugins/v1.NormalizeHTTPTimeout。
 type TimeoutConfig struct {
-	// HTTPDefaultMS 平台未下发 timeout 时使用的超时，避免出现 0（永不超时）
-	HTTPDefaultMS int
-	// HTTPMaxMS 非 0 时对外部传入的超时做上限截断
-	HTTPMaxMS int
-	// DBMS 数据库连接与查询的整体超时
+	// DBMS 一次数据库动作从建立连接到取完结果的总时长
 	DBMS int
 }
 
+// NormalizeDBTimeoutMS 返回实际生效的数据库超时毫秒数：
+// 非正数用默认值，其余收敛到 [MinDBTimeoutMS, MaxDBTimeoutMS]。
+func NormalizeDBTimeoutMS(ms int) int {
+	switch {
+	case ms <= 0:
+		return DefaultDBTimeoutMS
+	case ms < MinDBTimeoutMS:
+		return MinDBTimeoutMS
+	case ms > MaxDBTimeoutMS:
+		return MaxDBTimeoutMS
+	default:
+		return ms
+	}
+}
+
 func (c *TimeoutConfig) Complete() {
-	if c.HTTPDefaultMS <= 0 {
-		c.HTTPDefaultMS = DefaultHTTPTimeoutMS
-	}
-	if c.HTTPMaxMS < 0 {
-		c.HTTPMaxMS = 0
-	}
-	if c.DBMS <= 0 {
-		c.DBMS = DefaultDBTimeoutMS
-	}
+	c.DBMS = NormalizeDBTimeoutMS(c.DBMS)
 }
 
-// HTTPTimeout 返回单次 HTTP 调用最终生效的超时。
-// externalMS 是平台下发的毫秒值，非正数表示平台没有指定，此时使用本地默认值。
-func (c *TimeoutConfig) HTTPTimeout(externalMS int) time.Duration {
-	ms := externalMS
-	if ms <= 0 {
-		ms = c.HTTPDefaultMS
-	}
-	if c.HTTPMaxMS > 0 && ms > c.HTTPMaxMS {
-		ms = c.HTTPMaxMS
-	}
-	if ms <= 0 {
-		ms = DefaultHTTPTimeoutMS
-	}
-	return time.Duration(ms) * time.Millisecond
-}
-
-// DBTimeout 返回单次数据库操作（连接 + 查询）的超时。
+// DBTimeout 返回单次数据库操作（连接 + 查询 + 读取结果）的超时。
 func (c *TimeoutConfig) DBTimeout() time.Duration {
-	ms := c.DBMS
-	if ms <= 0 {
-		ms = DefaultDBTimeoutMS
-	}
-	return time.Duration(ms) * time.Millisecond
+	return time.Duration(NormalizeDBTimeoutMS(c.DBMS)) * time.Millisecond
 }

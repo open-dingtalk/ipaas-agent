@@ -28,7 +28,7 @@ func (p *ProxyMySQLPlugin) Init() error {
 }
 
 func (p *ProxyMySQLPlugin) HandleMessage(ctx context.Context, df *v1.DFWrap) (*payload.DataFrameResponse, error) {
-	res, err := v1.HandleMySQLProxyRequest(df.GetDataModelV1())
+	res, err := v1.HandleMySQLProxyRequest(ctx, df.GetDataModelV1())
 	if err != nil {
 		return payload.NewErrorDataFrameResponse(err), err
 	}

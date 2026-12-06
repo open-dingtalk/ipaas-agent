@@ -76,8 +76,11 @@ func (hook *PtermHook) Fire(entry *logrus.Entry) error {
 		logger.Warn(message, logger.Args(args...))
 	case logrus.ErrorLevel:
 		logger.Error(message, logger.Args(args...), logger.Args("caller", entry.Caller.Function))
-	case logrus.FatalLevel:
-		logger.Fatal(message, logger.Args(args...), logger.Args("caller", entry.Caller.Function))
+	case logrus.FatalLevel, logrus.PanicLevel:
+		// 不能调 pterm 的 logger.Fatal：它打印完会直接 os.Exit(1)。而 logrus 是先跑钩子、
+		// 再把这条日志写进输出（log1.txt），在钩子里退出，文件里就永远留不下导致进程退出的那条记录。
+		// 这里只负责在控制台上显示，退出交给 logrus 自己在写完文件之后做。
+		logger.Error(message, logger.Args(args...), logger.Args("caller", entry.Caller.Function), logger.Args("level", entry.Level.String()))
 	case logrus.DebugLevel:
 		logger.Debug(message, logger.Args(args...))
 	default:

@@ -9,8 +9,46 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
+  # 先跑测试再构建：此前流水线只构建不测试，带着失败用例也能发版
+  test:
     runs-on: ubuntu-latest
+    # 不设超时的话，go test -race 一旦挂起会一直占到 GitHub 默认的 360 分钟，
+    # 把后面的构建和发布一起堵死
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          # 不用 go-version-file: go.mod：那会把发布产物钉在 go.mod 写的那个补丁版本上
+          # （1.23.3，2024-11），此后标准库的安全修复全都进不了产物。
+          # 1.23.x 每次取该 minor 的最新补丁版，语言版本仍与 go.mod 的 go 1.23.3 一致。
+          go-version: '1.23.x'
+
+      - name: Check formatting
+        run: |
+          UNFORMATTED=$(gofmt -l .)
+          if [ -n "${UNFORMATTED}" ]; then
+            echo "以下文件未经 gofmt 格式化："
+            echo "${UNFORMATTED}"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        # 数据库插件的真实库用例默认跳过（见 README「运行测试」），其余全部必须通过
+        run: go test ./... -race -count=1
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       matrix:
         goos: [linux, windows, darwin]
@@ -28,7 +66,10 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          # 不用 go-version-file: go.mod：那会把发布产物钉在 go.mod 写的那个补丁版本上
+          # （1.23.3，2024-11），此后标准库的安全修复全都进不了产物。
+          # 1.23.x 每次取该 minor 的最新补丁版，语言版本仍与 go.mod 的 go 1.23.3 一致。
+          go-version: '1.23.x'
 
       - name: Build
         env:
@@ -39,6 +80,9 @@ jobs:
           BUILD_TIME=$(date "+%F_%T")
           GIT_COMMIT=$(git rev-parse HEAD)
           VERSION=${GITHUB_REF#refs/tags/}
+          # 上报服务端的 extras.version 与 buildinfo 注释约定的是 1.0.0 形式，不带 v 前缀；
+          # 只剥前导 v，pre-1.0.1 这类预发布 tag 原样保留。
+          VERSION=${VERSION#v}
           
           OUTPUT="ipaas-agent-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}"
           if [ "${{ matrix.goos }}" = "windows" ]; then
@@ -50,7 +94,7 @@ jobs:
           echo "Build Time: ${BUILD_TIME}"
           echo "Git Commit: ${GIT_COMMIT}"
           
-          go build -ldflags "-X main.BuildTime=${BUILD_TIME} -X main.GitCommit=${GIT_COMMIT} -X main.Version=${VERSION}" -o ${OUTPUT}
+          go build -ldflags "-X github.com/open-dingtalk/ipaas-agent/pkg/buildinfo.BuildTime=${BUILD_TIME} -X github.com/open-dingtalk/ipaas-agent/pkg/buildinfo.GitCommit=${GIT_COMMIT} -X github.com/open-dingtalk/ipaas-agent/pkg/buildinfo.Version=${VERSION}" -o ${OUTPUT}
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
@@ -63,6 +107,7 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
 
